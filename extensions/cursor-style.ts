@@ -1,9 +1,11 @@
 /**
  * Cursor Style - restyle the main editor's fake cursor.
  *
- * The editor's fake cursor is rendered as a reverse-video block
- * (`\x1b[7m<grapheme>\x1b[0m`), hardcoded in pi-tui. This extension wraps the
- * default editor and post-processes its render output, swapping that block
+ * The editor's fake cursor is emitted by pi-tui wrapped in zero-width APC
+ * markers (`FAKE_CURSOR_START`/`FAKE_CURSOR_END`) and only resolved to a
+ * reverse-video block (`\x1b[7m<grapheme>\x1b[27m`) by TUI.resolveFakeCursors()
+ * at draw time — after this extension's render() has run. This extension wraps
+ * the default editor and post-processes its render output, swapping that block
  * for a bar / underline / colorized block / hardware caret while preserving
  * cell width (so alignment and the IME cursor marker are unaffected).
  *
@@ -49,8 +51,23 @@ interface CursorStyleConfig {
 /** Fallback color when the config omits "color". */
 const DEFAULT_COLOR = "#00aaff";
 
-/** Matches the editor's fake cursor: reverse video around one grapheme. */
-const CURSOR_RE = /\x1b\[7m([^\x1b]*)\x1b\[0m/g;
+/** Zero-width APC markers current pi-tui wraps the fake cursor glyph in. */
+const FAKE_CURSOR_START = "\x1b_pi:fc\x07";
+const FAKE_CURSOR_END = "\x1b_pi:/fc\x07";
+
+/**
+ * Matches the editor's fake cursor: marker-wrapped (current pi-tui), or a bare
+ * reverse-video block (older builds, `\x1b[7m` … `\x1b[0m` / `\x1b[27m`).
+ */
+const CURSOR_RE = new RegExp(
+	`${FAKE_CURSOR_START}([\\s\\S]*?)${FAKE_CURSOR_END}|\\x1b\\[7m((?:(?!\\x1b).)*)\\x1b\\[(?:0|27)m`,
+	"g",
+);
+
+/** The grapheme is in whichever capture group matched. */
+function cursorGrapheme(markered: string | undefined, legacy: string | undefined): string {
+	return markered ?? legacy ?? "";
+}
 
 const CONFIG_PATH = join(homedir(), ".pi", "agent", "cursor-style.json");
 const SETTINGS_PATH = join(homedir(), ".pi", "agent", "settings.json");
@@ -178,10 +195,12 @@ class CursorStyleEditor extends CustomEditor {
 			// zero-width CURSOR_MARKER before it stays in place, so pi keeps
 			// positioning the terminal's hardware cursor at the caret cell.
 			// Characters never move or get covered — the VS Code look.
-			return line.replace(CURSOR_RE, (_match, ch: string) => ch);
+			return line.replace(CURSOR_RE, (_m, ch, legacyCh) => cursorGrapheme(ch, legacyCh));
 		}
 		if (style !== "bar") {
-			return line.replace(CURSOR_RE, (_match, ch: string) => this.restyle(ch, style, color));
+			return line.replace(CURSOR_RE, (_m, ch, legacyCh) =>
+				this.restyle(cursorGrapheme(ch, legacyCh), style, color),
+			);
 		}
 		// Bar: insert the beam BETWEEN characters so the character at the
 		// cursor stays visible (matching how the default block wraps a
@@ -190,7 +209,8 @@ class CursorStyleEditor extends CustomEditor {
 		// line falls back to the reverse-video block to avoid overflow.
 		const canBorrow = line.endsWith(" ");
 		let borrowed = false;
-		const out = line.replace(CURSOR_RE, (_match, ch: string) => {
+		const out = line.replace(CURSOR_RE, (_m, raw, legacyRaw) => {
+			const ch = cursorGrapheme(raw, legacyRaw);
 			if (ch === " ") {
 				// End-of-line cursor: the beam takes the cursor cell itself.
 				return this.paintBar(color);
@@ -199,7 +219,7 @@ class CursorStyleEditor extends CustomEditor {
 				borrowed = true;
 				return this.paintBar(color) + ch;
 			}
-			return `\x1b[7m${ch}\x1b[0m`;
+			return `\x1b[7m${ch}\x1b[27m`;
 		});
 		return borrowed ? out.replace(/ $/, "") : out;
 	}
